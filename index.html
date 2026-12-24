@@ -943,6 +943,13 @@
                     <SalesReportView transactions={transactions} />
                   )}
 
+                  {activeMenu === 'stock-flow' && (
+                    <StockFlowView
+                      products={products}
+                      transactions={transactions}
+                    />
+                  )}
+
                   {activeMenu === 'pricing' && (
                     <PricingRecommendationView
                       geminiApiKey={geminiApiKey}
