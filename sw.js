@@ -1,21 +1,21 @@
-const CACHE_NAME = 'warung-mami-papi-v1';
+const CACHE_NAME = 'warung-mami-papi-v2';
 const URLS_TO_CACHE = [
   '/',
   '/index.html',
-  '/manifest.json'
+  '/manifest.json',
+  '/icon-192.png',
+  '/icon-512.png',
 ];
 
-// Install Service Worker & simpan cache awal
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(URLS_TO_CACHE);
+      return cache.addAll(URLS_TO_CACHE).catch(() => {});
     })
   );
   self.skipWaiting();
 });
 
-// Bersihkan cache versi lama saat update
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((cacheNames) => {
@@ -29,11 +29,9 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Strategi Network First, fallback ke Cache jika offline
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
-  // Jangan cache panggilan API Gemini / pencarian eksternal
   if (event.request.url.includes('generativelanguage.googleapis.com')) {
     return;
   }
