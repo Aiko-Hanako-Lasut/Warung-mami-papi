@@ -2,18 +2,14 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Warung Mami Papi - Kasir & Stok</title>
 
     <meta name="theme-color" content="#123274" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="Warung MP" />
-    <link rel="manifest" href="/manifest.json" />
-    <link rel="apple-touch-icon" href="/icon-192.png" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -68,6 +64,79 @@
         animation: popIn 0.22s ease-out forwards;
       }
     </style>
+
+    <!-- PWA Manifest + Ikon 192x192 & 512x512 Otomatis -->
+    <script>
+      (function setupPwaManifest() {
+        function createBrandIconDataUrl(size) {
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return '';
+
+          const radius = Math.round(size * 0.22);
+          ctx.fillStyle = '#123274';
+          ctx.beginPath();
+          ctx.roundRect(0, 0, size, size, radius);
+          ctx.fill();
+
+          const badgePad = Math.round(size * 0.14);
+          const badgeSize = size - badgePad * 2;
+          ctx.fillStyle = '#FACC15';
+          ctx.beginPath();
+          ctx.roundRect(badgePad, badgePad, badgeSize, badgeSize, Math.round(radius * 0.75));
+          ctx.fill();
+
+          ctx.fillStyle = '#123274';
+          ctx.font = `800 ${Math.round(size * 0.48)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('W', size / 2, size / 2 + Math.round(size * 0.03));
+
+          return canvas.toDataURL('image/png');
+        }
+
+        const icon192 = createBrandIconDataUrl(192);
+        const icon512 = createBrandIconDataUrl(512);
+        const icons = [];
+        if (icon192) {
+          icons.push({ src: icon192, sizes: '192x192', type: 'image/png', purpose: 'any maskable' });
+        }
+        if (icon512) {
+          icons.push({ src: icon512, sizes: '512x512', type: 'image/png', purpose: 'any maskable' });
+        }
+
+        if (icon192) {
+          const appleLink = document.createElement('link');
+          appleLink.rel = 'apple-touch-icon';
+          appleLink.href = icon192;
+          document.head.appendChild(appleLink);
+        }
+
+        const manifestObj = {
+          name: 'Warung Mami Papi - Kasir & Stok',
+          short_name: 'Warung MP',
+          description: 'Aplikasi kasir harian, stok barang, dan daftar kasbon Warung Mami Papi',
+          start_url: './',
+          scope: './',
+          display: 'standalone',
+          orientation: 'portrait-primary',
+          background_color: '#123274',
+          theme_color: '#123274',
+          icons,
+        };
+
+        const manifestBlob = new Blob([JSON.stringify(manifestObj)], {
+          type: 'application/manifest+json',
+        });
+        const manifestUrl = URL.createObjectURL(manifestBlob);
+        const manifestLink = document.createElement('link');
+        manifestLink.rel = 'manifest';
+        manifestLink.href = manifestUrl;
+        document.head.appendChild(manifestLink);
+      })();
+    </script>
   </head>
 
   <body class="bg-[#f4f6f9] text-slate-900 antialiased">
@@ -626,9 +695,18 @@
             e.preventDefault();
             setDeferredPrompt(e);
           };
+          const handleAppInstalled = () => {
+            setDeferredPrompt(null);
+            setShowInstallModal(false);
+            showToast('Aplikasi Warung Mami Papi berhasil diinstal.');
+          };
           window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-          return () => window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-        }, []);
+          window.addEventListener('appinstalled', handleAppInstalled);
+          return () => {
+            window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+            window.removeEventListener('appinstalled', handleAppInstalled);
+          };
+        }, [showToast]);
 
         const handleInstallAppClick = async () => {
           if (deferredPrompt) {
@@ -989,7 +1067,7 @@
                     <p className="bg-blue-50 p-3.5 rounded-2xl border border-blue-100">
                       <strong className="text-[#123274] block mb-1">HP / Tablet Android (Chrome):</strong>
                       Ketuk titik tiga <strong>(⋮)</strong> di kanan atas &rarr; pilih{' '}
-                      <strong>Tambahkan ke Layar Utama</strong>.
+                      <strong>Instal aplikasi</strong> atau <strong>Tambahkan ke Layar Utama</strong>.
                     </p>
                     <p className="bg-amber-50 p-3.5 rounded-2xl border border-amber-200">
                       <strong className="text-[#123274] block mb-1">iPad / iPhone (Safari):</strong>
@@ -3835,10 +3913,33 @@ Jawab HANYA dalam format JSON murni tanpa markdown code block dengan struktur pe
       );
     </script>
 
+    <!-- Service Worker Otomatis via Blob URL agar Syarat PWA Install Terpenuhi -->
     <script>
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch(() => {});
+          const swCode = `
+            const CACHE_NAME = 'warung-mami-papi-pwa-v1';
+            self.addEventListener('install', (event) => {
+              event.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener('activate', (event) => {
+              event.waitUntil(self.clients.claim());
+            });
+            self.addEventListener('fetch', (event) => {
+              if (event.request.method !== 'GET') return;
+              event.respondWith(
+                fetch(event.request).catch(() => caches.match(event.request))
+              );
+            });
+          `;
+          const swBlob = new Blob([swCode], { type: 'application/javascript' });
+          const swUrl = URL.createObjectURL(swBlob);
+          navigator.serviceWorker
+            .register(swUrl, { scope: './' })
+            .then(() => {
+              setTimeout(() => URL.revokeObjectURL(swUrl), 5000);
+            })
+            .catch(() => {});
         });
       }
     </script>
