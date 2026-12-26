@@ -42,7 +42,6 @@
     <script src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
     <script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
 
-    <!-- Firebase SDK (Compat UMD agar mudah dipakai di single index.html) -->
     <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-analytics-compat.js"></script>
@@ -86,7 +85,6 @@
         CartesianGrid,
       } = RechartsLib;
 
-      // Konfigurasi Firebase Warung Mami Papi
       const DEFAULT_FIREBASE_CONFIG = {
         apiKey: "AIzaSyB2J7gE36a3DZ2l55i6Y4rMxqLgBj_0H2w",
         authDomain: "warung-mami-papi.firebaseapp.com",
@@ -211,6 +209,21 @@
         if (!product) return 0;
         if (typeof product.stock === 'number') return Math.max(0, product.stock);
         return Math.max(0, Number(product.warehouseStock || 0) + Number(product.displayStock || 0));
+      };
+
+      const getKasbonPaidAmount = (tx) => {
+        if (!tx || tx.paymentMethod !== 'KASBON') return 0;
+        const total = Math.max(0, Number(tx.totalAmount || 0));
+        if (tx.status === 'paid' && (tx.paidAmount === undefined || tx.paidAmount === null)) {
+          return total;
+        }
+        return Math.max(0, Math.min(total, Number(tx.paidAmount || 0)));
+      };
+
+      const getKasbonRemainingAmount = (tx) => {
+        if (!tx || tx.paymentMethod !== 'KASBON') return 0;
+        const total = Math.max(0, Number(tx.totalAmount || 0));
+        return Math.max(0, total - getKasbonPaidAmount(tx));
       };
 
       const compressImageFile = (file, maxSize = 420, quality = 0.68) => {
@@ -422,6 +435,38 @@
           }
         }, [geminiApiKey]);
 
+        const pushToCloud = useCallback(
+          (nextCats, nextProds, nextTxs, timestamp) => {
+            const docRef = getFirestoreDocRef();
+            if (!docRef) return Promise.resolve();
+            const ts = Number(timestamp || Date.now());
+            setCloudStatus('Menyimpan...');
+            return docRef
+              .set(
+                {
+                  categories: nextCats,
+                  products: nextProds,
+                  transactions: nextTxs,
+                  updatedAt: ts,
+                  updatedBy: syncMeta.deviceId,
+                },
+                { merge: true }
+              )
+              .then(() => {
+                setSyncMeta((prev) => ({
+                  ...prev,
+                  updatedAt: Math.max(Number(prev.updatedAt || 0), ts),
+                }));
+                setCloudStatus('Tersinkron Cloud');
+              })
+              .catch(() => {
+                setCloudStatus('Gagal Sinkron');
+                showToast('Gagal kirim ke Firebase. Cek Firestore & Rules.', 'error');
+              });
+          },
+          [syncMeta.deviceId, showToast]
+        );
+
         useEffect(() => {
           const docRef = getFirestoreDocRef();
           if (!docRef) {
@@ -436,8 +481,9 @@
                 const localCats = loadFromStorage(STORAGE_KEYS.CATEGORIES, []);
                 const localProds = loadFromStorage(STORAGE_KEYS.PRODUCTS, []);
                 const localTxs = loadFromStorage(STORAGE_KEYS.TRANSACTIONS, []);
+                const localMeta = loadFromStorage(STORAGE_KEYS.META, { updatedAt: 0 });
                 if (localCats.length > 0 || localProds.length > 0 || localTxs.length > 0) {
-                  const nowTs = Date.now();
+                  const nowTs = Number(localMeta.updatedAt || Date.now());
                   docRef
                     .set({
                       categories: localCats,
@@ -446,49 +492,49 @@
                       updatedAt: nowTs,
                       updatedBy: syncMeta.deviceId,
                     })
+                    .then(() => setCloudStatus('Tersinkron Cloud'))
                     .catch(() => setCloudStatus('Gagal Sinkron'));
                 }
                 return;
               }
 
               const remote = snap.data() || {};
+              if (remote.updatedBy === syncMeta.deviceId && !isApplyingRemoteRef.current) {
+                setCloudStatus('Tersinkron Cloud');
+                return;
+              }
+
               const remoteUpdatedAt = Number(remote.updatedAt || 0);
-              const localUpdatedAt = Number(syncMeta.updatedAt || 0);
+              const currentMeta = loadFromStorage(STORAGE_KEYS.META, { updatedAt: 0 });
+              const localUpdatedAt = Number(currentMeta.updatedAt || syncMeta.updatedAt || 0);
 
               const hasRemoteData =
                 (Array.isArray(remote.categories) && remote.categories.length > 0) ||
                 (Array.isArray(remote.products) && remote.products.length > 0) ||
                 (Array.isArray(remote.transactions) && remote.transactions.length > 0);
 
-              const hasLocalData =
-                categories.length > 0 || products.length > 0 || transactions.length > 0;
-
-              if (remoteUpdatedAt > localUpdatedAt || (!hasLocalData && hasRemoteData)) {
+              if (hasRemoteData && (remoteUpdatedAt >= localUpdatedAt || localUpdatedAt === 0)) {
                 isApplyingRemoteRef.current = true;
                 if (Array.isArray(remote.categories)) setCategories(remote.categories);
                 if (Array.isArray(remote.products)) setProducts(remote.products);
                 if (Array.isArray(remote.transactions)) setTransactions(remote.transactions);
-                setSyncMeta((prev) => ({
-                  ...prev,
-                  updatedAt: remoteUpdatedAt || Date.now(),
-                }));
+
+                const effectiveTs = remoteUpdatedAt || Date.now();
+                try {
+                  localStorage.setItem(
+                    STORAGE_KEYS.META,
+                    JSON.stringify({ ...currentMeta, updatedAt: effectiveTs })
+                  );
+                } catch {
+                  // abaikan
+                }
+                setSyncMeta((prev) => ({ ...prev, updatedAt: effectiveTs }));
                 setCloudStatus('Tersinkron Cloud');
                 setTimeout(() => {
                   isApplyingRemoteRef.current = false;
-                }, 120);
-              } else if (localUpdatedAt > remoteUpdatedAt && hasLocalData) {
-                docRef
-                  .set(
-                    {
-                      categories,
-                      products,
-                      transactions,
-                      updatedAt: localUpdatedAt,
-                      updatedBy: syncMeta.deviceId,
-                    },
-                    { merge: true }
-                  )
-                  .catch(() => setCloudStatus('Gagal Sinkron'));
+                }, 150);
+              } else {
+                setCloudStatus('Tersinkron Cloud');
               }
             },
             () => {
@@ -497,29 +543,7 @@
           );
 
           return () => unsubscribe();
-        }, [cloudConfigVersion]);
-
-        const pushToCloud = useCallback(
-          (nextCats, nextProds, nextTxs, timestamp) => {
-            const docRef = getFirestoreDocRef();
-            if (!docRef) return;
-            setCloudStatus('Menyimpan...');
-            docRef
-              .set(
-                {
-                  categories: nextCats,
-                  products: nextProds,
-                  transactions: nextTxs,
-                  updatedAt: timestamp,
-                  updatedBy: syncMeta.deviceId,
-                },
-                { merge: true }
-              )
-              .then(() => setCloudStatus('Tersinkron Cloud'))
-              .catch(() => setCloudStatus('Gagal Sinkron'));
-          },
-          [syncMeta.deviceId]
-        );
+        }, [cloudConfigVersion, syncMeta.deviceId]);
 
         const markLocalChangeAndSync = useCallback(
           (nextCats, nextProds, nextTxs) => {
@@ -1168,7 +1192,6 @@
         );
       }
 
-      // 1. PANTAU TOKO
       function DashboardView({ products, transactions, onNavigate }) {
         const todayStr = getTodayDateString();
         const monthStr = getCurrentMonthString();
@@ -1179,12 +1202,34 @@
           const soldQtyByProduct = {};
 
           transactions.forEach((tx) => {
-            if (!tx || tx.status === 'unpaid') return;
-            const total = Number(tx.totalAmount || 0);
-            if (tx.date === todayStr) todayIncome += total;
-            if (typeof tx.date === 'string' && tx.date.startsWith(monthStr)) {
-              monthIncome += total;
+            if (!tx) return;
+            if (tx.paymentMethod === 'KASBON') {
+              const payments = Array.isArray(tx.payments) ? tx.payments : [];
+              if (payments.length > 0) {
+                payments.forEach((pay) => {
+                  const amt = Number(pay.amount || 0);
+                  if (pay.date === todayStr) todayIncome += amt;
+                  if (typeof pay.date === 'string' && pay.date.startsWith(monthStr)) {
+                    monthIncome += amt;
+                  }
+                });
+              } else if (tx.status === 'paid') {
+                const paidAmt = getKasbonPaidAmount(tx);
+                const paidDate = (tx.paidAt || '').slice(0, 10) || tx.date;
+                if (paidDate === todayStr) todayIncome += paidAmt;
+                if (typeof paidDate === 'string' && paidDate.startsWith(monthStr)) {
+                  monthIncome += paidAmt;
+                }
+              }
+            } else {
+              if (tx.status === 'unpaid') return;
+              const total = Number(tx.totalAmount || 0);
+              if (tx.date === todayStr) todayIncome += total;
+              if (typeof tx.date === 'string' && tx.date.startsWith(monthStr)) {
+                monthIncome += total;
+              }
             }
+
             if (Array.isArray(tx.items)) {
               tx.items.forEach((item) => {
                 const pid = item.productId || item.name;
@@ -1345,7 +1390,6 @@
         );
       }
 
-      // 2. TRANSAKSI HARIAN (KASIR)
       function PosView({ categories, products, setProducts, transactions, setTransactions, showToast }) {
         const [searchQuery, setSearchQuery] = useState('');
         const [selectedCategoryId, setSelectedCategoryId] = useState('all');
@@ -1487,6 +1531,8 @@
             time: timeStr,
             paymentMethod,
             status: paymentMethod === 'KASBON' ? 'unpaid' : 'paid',
+            paidAmount: 0,
+            payments: [],
             customerName: paymentMethod === 'KASBON' ? kasbonName.trim() : '',
             customerPhoto: paymentMethod === 'KASBON' ? kasbonPhoto : '',
             items: cart.map((c) => ({ ...c })),
@@ -1972,7 +2018,6 @@
         );
       }
 
-      // 3. KELOLA STOK BARANG
       function InventoryView({ categories, setCategories, products, setProducts, showToast }) {
         const [selectedCategoryId, setSelectedCategoryId] = useState(null);
         const [showCategoryModal, setShowCategoryModal] = useState(false);
@@ -2564,19 +2609,27 @@
         );
       }
 
-      // 4. DAFTAR KASBON
+      // 4. DAFTAR KASBON (DENGAN EDIT, HAPUS, & BAYAR PER NOMINAL UANG)
       function KasbonView({ transactions, setTransactions, showToast }) {
         const [selectedCustomerKey, setSelectedCustomerKey] = useState(null);
-        const [showManualModal, setShowManualModal] = useState(false);
 
-        const [manualName, setManualName] = useState('');
-        const [manualDate, setManualDate] = useState(getTodayDateString());
-        const [manualTime, setManualTime] = useState(getCurrentTimeString());
-        const [manualPhoto, setManualPhoto] = useState('');
-        const [manualItems, setManualItems] = useState([{ name: '', qty: '1', price: '' }]);
+        const [showFormModal, setShowFormModal] = useState(false);
+        const [editingEntryId, setEditingEntryId] = useState(null);
+        const [formName, setFormName] = useState('');
+        const [formDate, setFormDate] = useState(getTodayDateString());
+        const [formTime, setFormTime] = useState(getCurrentTimeString());
+        const [formPhoto, setFormPhoto] = useState('');
+        const [formItems, setFormItems] = useState([{ name: '', qty: '1', price: '' }]);
+
+        const [deleteEntryId, setDeleteEntryId] = useState(null);
+
+        const [showPayModal, setShowPayModal] = useState(false);
+        const [payAmountInput, setPayAmountInput] = useState('');
+        const [payDateInput, setPayDateInput] = useState(getTodayDateString());
+        const [payTimeInput, setPayTimeInput] = useState(getCurrentTimeString());
 
         const kasbonTransactions = useMemo(
-          () => transactions.filter((t) => t.paymentMethod === 'KASBON'),
+          () => transactions.filter((t) => t && t.paymentMethod === 'KASBON'),
           [transactions]
         );
 
@@ -2597,9 +2650,10 @@
             }
             const group = map.get(key);
             if (!group.photo && tx.customerPhoto) group.photo = tx.customerPhoto;
-            if (tx.status === 'unpaid') {
-              group.unpaidTotal += Number(tx.totalAmount || 0);
-              group.unpaidCount += 1;
+            const remaining = getKasbonRemainingAmount(tx);
+            if (remaining > 0 || tx.status === 'unpaid') {
+              group.unpaidTotal += remaining;
+              if (remaining > 0) group.unpaidCount += 1;
             }
             group.entries.push(tx);
           });
@@ -2615,6 +2669,29 @@
           [customerGroups, selectedCustomerKey]
         );
 
+        const customerPaymentHistory = useMemo(() => {
+          if (!activeCustomer) return [];
+          const list = [];
+          activeCustomer.entries.forEach((entry) => {
+            const pays = Array.isArray(entry.payments) ? entry.payments : [];
+            pays.forEach((p, idx) => {
+              list.push({
+                id: p.id || `${entry.id}-pay-${idx}`,
+                entryId: entry.id,
+                amount: Number(p.amount || 0),
+                date: p.date || entry.date || getTodayDateString(),
+                time: p.time || entry.time || '',
+                note: p.note || '',
+              });
+            });
+          });
+          return list.sort((a, b) => {
+            const dCmp = String(b.date).localeCompare(String(a.date));
+            if (dCmp !== 0) return dCmp;
+            return String(b.time).localeCompare(String(a.time));
+          });
+        }, [activeCustomer]);
+
         const entriesByDate = useMemo(() => {
           if (!activeCustomer) return [];
           const dateMap = new Map();
@@ -2625,8 +2702,9 @@
             }
             const dg = dateMap.get(dKey);
             const amt = Number(entry.totalAmount || 0);
+            const rem = getKasbonRemainingAmount(entry);
             dg.allTotal += amt;
-            if (entry.status === 'unpaid') dg.unpaidTotal += amt;
+            dg.unpaidTotal += rem;
             dg.entries.push(entry);
           });
 
@@ -2640,47 +2718,66 @@
             }));
         }, [activeCustomer]);
 
-        const openManualModalForCustomer = (presetName = '') => {
-          setManualName(presetName);
-          setManualDate(getTodayDateString());
-          setManualTime(getCurrentTimeString());
-          setManualPhoto('');
-          setManualItems([{ name: '', qty: '1', price: '' }]);
-          setShowManualModal(true);
+        const openAddKasbonModal = (presetName = '') => {
+          setEditingEntryId(null);
+          setFormName(presetName);
+          setFormDate(getTodayDateString());
+          setFormTime(getCurrentTimeString());
+          setFormPhoto('');
+          setFormItems([{ name: '', qty: '1', price: '' }]);
+          setShowFormModal(true);
         };
 
-        const handleManualPhotoUpload = async (e) => {
+        const openEditKasbonModal = (entry) => {
+          setEditingEntryId(entry.id);
+          setFormName(entry.customerName || '');
+          setFormDate(entry.date || getTodayDateString());
+          setFormTime(entry.time || getCurrentTimeString());
+          setFormPhoto(entry.customerPhoto || '');
+          const rows =
+            Array.isArray(entry.items) && entry.items.length > 0
+              ? entry.items.map((it) => ({
+                  name: it.name || '',
+                  qty: String(it.qty ?? 1),
+                  price: String(it.sellPrice ?? 0),
+                }))
+              : [{ name: '', qty: '1', price: String(entry.totalAmount ?? 0) }];
+          setFormItems(rows);
+          setShowFormModal(true);
+        };
+
+        const handleFormPhotoUpload = async (e) => {
           const file = e.target.files?.[0];
           if (!file) return;
           try {
             const compressed = await compressImageFile(file, 320, 0.65);
-            setManualPhoto(compressed);
+            setFormPhoto(compressed);
           } catch (err) {
             showToast(err.message || 'Gagal memproses foto.', 'error');
           }
         };
 
-        const addManualRow = () => {
-          setManualItems((prev) => [...prev, { name: '', qty: '1', price: '' }]);
+        const addFormRow = () => {
+          setFormItems((prev) => [...prev, { name: '', qty: '1', price: '' }]);
         };
 
-        const updateManualRow = (idx, field, val) => {
-          setManualItems((prev) => prev.map((row, i) => (i === idx ? { ...row, [field]: val } : row)));
+        const updateFormRow = (idx, field, val) => {
+          setFormItems((prev) => prev.map((row, i) => (i === idx ? { ...row, [field]: val } : row)));
         };
 
-        const removeManualRow = (idx) => {
-          setManualItems((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+        const removeFormRow = (idx) => {
+          setFormItems((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
         };
 
-        const handleSaveManualKasbon = (e) => {
+        const handleSaveKasbonForm = (e) => {
           e.preventDefault();
-          const cleanName = manualName.trim();
+          const cleanName = formName.trim();
           if (!cleanName) {
             showToast('Nama orang yang bon wajib diisi.', 'error');
             return;
           }
 
-          const validItems = manualItems
+          const validItems = formItems
             .map((row) => ({
               name: row.name.trim() || 'Barang Kasbon',
               qty: Math.max(1, Number(row.qty || 1)),
@@ -2699,15 +2796,46 @@
             return;
           }
 
+          const cleanDate = formDate || getTodayDateString();
+          const cleanTime = formTime || getCurrentTimeString();
+
+          if (editingEntryId) {
+            setTransactions((prev) =>
+              prev.map((t) => {
+                if (t.id !== editingEntryId) return t;
+                const existingPaid = Math.min(totalAmount, getKasbonPaidAmount(t));
+                const isNowPaid = existingPaid >= totalAmount && totalAmount > 0;
+                return {
+                  ...t,
+                  customerName: cleanName,
+                  customerPhoto: formPhoto,
+                  date: cleanDate,
+                  time: cleanTime,
+                  items: validItems,
+                  totalAmount,
+                  paidAmount: existingPaid,
+                  status: isNowPaid ? 'paid' : 'unpaid',
+                  paidAt: isNowPaid ? t.paidAt || `${getTodayDateString()} ${getCurrentTimeString()}` : null,
+                };
+              })
+            );
+            setSelectedCustomerKey(cleanName.toLowerCase());
+            setShowFormModal(false);
+            showToast(`Bon ${cleanName} berhasil diperbarui.`);
+            return;
+          }
+
           const newKasbonTx = {
             id: `kasbon-${Date.now()}`,
             source: 'manual',
-            date: manualDate || getTodayDateString(),
-            time: manualTime || getCurrentTimeString(),
+            date: cleanDate,
+            time: cleanTime,
             paymentMethod: 'KASBON',
             status: 'unpaid',
+            paidAmount: 0,
+            payments: [],
             customerName: cleanName,
-            customerPhoto: manualPhoto,
+            customerPhoto: formPhoto,
             items: validItems,
             totalAmount,
             paidAt: null,
@@ -2715,14 +2843,132 @@
 
           setTransactions((prev) => [newKasbonTx, ...prev]);
           setSelectedCustomerKey(cleanName.toLowerCase());
-          setShowManualModal(false);
+          setShowFormModal(false);
           showToast(`Kasbon ${cleanName} ditambahkan.`);
+        };
+
+        const confirmDeleteKasbonEntry = () => {
+          if (!deleteEntryId) return;
+          setTransactions((prev) => prev.filter((t) => t.id !== deleteEntryId));
+          setDeleteEntryId(null);
+          showToast('Catatan bon dihapus.');
+        };
+
+        const openPayNominalModal = () => {
+          if (!activeCustomer || activeCustomer.unpaidTotal <= 0) return;
+          setPayAmountInput(String(activeCustomer.unpaidTotal));
+          setPayDateInput(getTodayDateString());
+          setPayTimeInput(getCurrentTimeString());
+          setShowPayModal(true);
+        };
+
+        const handleSubmitPartialOrFullPayment = (e) => {
+          e.preventDefault();
+          if (!activeCustomer) return;
+
+          const rawAmount = Number(payAmountInput || 0);
+          if (rawAmount <= 0) {
+            showToast('Masukkan jumlah uang pembayaran yang valid.', 'error');
+            return;
+          }
+
+          const appliedAmount = Math.min(rawAmount, activeCustomer.unpaidTotal);
+          if (appliedAmount <= 0) {
+            showToast('Kasbon pembeli ini sudah lunas.', 'error');
+            return;
+          }
+
+          const pDate = payDateInput || getTodayDateString();
+          const pTime = payTimeInput || getCurrentTimeString();
+          const pStamp = `${pDate} ${pTime}`;
+
+          let remainingToAllocate = appliedAmount;
+
+          const orderedEntries = [...activeCustomer.entries].sort((a, b) => {
+            const dCmp = String(a.date || '').localeCompare(String(b.date || ''));
+            if (dCmp !== 0) return dCmp;
+            const tCmp = String(a.time || '').localeCompare(String(b.time || ''));
+            if (tCmp !== 0) return tCmp;
+            return String(a.id || '').localeCompare(String(b.id || ''));
+          });
+
+          const allocationById = new Map();
+          orderedEntries.forEach((entry) => {
+            const rem = getKasbonRemainingAmount(entry);
+            if (rem > 0 && remainingToAllocate > 0) {
+              const take = Math.min(rem, remainingToAllocate);
+              allocationById.set(entry.id, take);
+              remainingToAllocate -= take;
+            }
+          });
+
+          setTransactions((prev) =>
+            prev.map((t) => {
+              if (!allocationById.has(t.id)) return t;
+              const addPaid = allocationById.get(t.id);
+              const total = Math.max(0, Number(t.totalAmount || 0));
+              const nextPaid = Math.min(total, getKasbonPaidAmount(t) + addPaid);
+              const isFull = nextPaid >= total;
+              const prevPays = Array.isArray(t.payments) ? t.payments : [];
+              const newPayRecord = {
+                id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                amount: addPaid,
+                date: pDate,
+                time: pTime,
+                note: isFull ? 'Pelunasan' : 'Bayar sebagian',
+              };
+
+              return {
+                ...t,
+                paidAmount: nextPaid,
+                payments: [...prevPays, newPayRecord],
+                status: isFull ? 'paid' : 'unpaid',
+                paidAt: isFull ? pStamp : t.paidAt || null,
+              };
+            })
+          );
+
+          setShowPayModal(false);
+          if (appliedAmount >= activeCustomer.unpaidTotal) {
+            showToast(`Kasbon ${activeCustomer.name} sebesar ${formatRupiah(appliedAmount)} telah lunas.`);
+          } else {
+            showToast(
+              `Pembayaran ${formatRupiah(appliedAmount)} dicatat. Sisa bon ${activeCustomer.name}: ${formatRupiah(
+                activeCustomer.unpaidTotal - appliedAmount
+              )}.`
+            );
+          }
         };
 
         const markEntryPaid = (entryId) => {
           const paidStamp = `${getTodayDateString()} ${getCurrentTimeString()}`;
           setTransactions((prev) =>
-            prev.map((t) => (t.id === entryId ? { ...t, status: 'paid', paidAt: paidStamp } : t))
+            prev.map((t) => {
+              if (t.id !== entryId) return t;
+              const total = Math.max(0, Number(t.totalAmount || 0));
+              const rem = Math.max(0, total - getKasbonPaidAmount(t));
+              const prevPays = Array.isArray(t.payments) ? t.payments : [];
+              const nextPays =
+                rem > 0
+                  ? [
+                      ...prevPays,
+                      {
+                        id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                        amount: rem,
+                        date: getTodayDateString(),
+                        time: getCurrentTimeString(),
+                        note: 'Pelunasan bon',
+                      },
+                    ]
+                  : prevPays;
+              return {
+                ...t,
+                status: 'paid',
+                paidAmount: total,
+                payments: nextPays,
+                paidAt: paidStamp,
+              };
+            })
           );
           showToast('Bon ditandai lunas.');
         };
@@ -2730,14 +2976,35 @@
         const markDatePaid = (customerKey, dateStr) => {
           const paidStamp = `${getTodayDateString()} ${getCurrentTimeString()}`;
           setTransactions((prev) =>
-            prev.map((t) =>
-              t.paymentMethod === 'KASBON' &&
-              (t.customerName || 'Tanpa Nama').trim().toLowerCase() === customerKey &&
-              t.date === dateStr &&
-              t.status === 'unpaid'
-                ? { ...t, status: 'paid', paidAt: paidStamp }
-                : t
-            )
+            prev.map((t) => {
+              if (
+                t.paymentMethod === 'KASBON' &&
+                (t.customerName || 'Tanpa Nama').trim().toLowerCase() === customerKey &&
+                t.date === dateStr &&
+                getKasbonRemainingAmount(t) > 0
+              ) {
+                const total = Math.max(0, Number(t.totalAmount || 0));
+                const rem = getKasbonRemainingAmount(t);
+                const prevPays = Array.isArray(t.payments) ? t.payments : [];
+                return {
+                  ...t,
+                  status: 'paid',
+                  paidAmount: total,
+                  payments: [
+                    ...prevPays,
+                    {
+                      id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      amount: rem,
+                      date: getTodayDateString(),
+                      time: getCurrentTimeString(),
+                      note: `Lunas tanggal ${dateStr}`,
+                    },
+                  ],
+                  paidAt: paidStamp,
+                };
+              }
+              return t;
+            })
           );
           showToast(`Bon tanggal ${dateStr} ditandai lunas.`);
         };
@@ -2745,13 +3012,34 @@
         const markAllCustomerPaid = (customerKey) => {
           const paidStamp = `${getTodayDateString()} ${getCurrentTimeString()}`;
           setTransactions((prev) =>
-            prev.map((t) =>
-              t.paymentMethod === 'KASBON' &&
-              (t.customerName || 'Tanpa Nama').trim().toLowerCase() === customerKey &&
-              t.status === 'unpaid'
-                ? { ...t, status: 'paid', paidAt: paidStamp }
-                : t
-            )
+            prev.map((t) => {
+              if (
+                t.paymentMethod === 'KASBON' &&
+                (t.customerName || 'Tanpa Nama').trim().toLowerCase() === customerKey &&
+                getKasbonRemainingAmount(t) > 0
+              ) {
+                const total = Math.max(0, Number(t.totalAmount || 0));
+                const rem = getKasbonRemainingAmount(t);
+                const prevPays = Array.isArray(t.payments) ? t.payments : [];
+                return {
+                  ...t,
+                  status: 'paid',
+                  paidAmount: total,
+                  payments: [
+                    ...prevPays,
+                    {
+                      id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      amount: rem,
+                      date: getTodayDateString(),
+                      time: getCurrentTimeString(),
+                      note: 'Lunasi semua',
+                    },
+                  ],
+                  paidAt: paidStamp,
+                };
+              }
+              return t;
+            })
           );
           showToast('Semua kasbon ditandai lunas.');
         };
@@ -2764,12 +3052,12 @@
                   <div>
                     <h2 className="text-lg font-extrabold text-[#123274]">Daftar Nama Kasbon</h2>
                     <p className="text-sm text-slate-500">
-                      Tekan nama orang untuk melihat detail bon per tanggal.
+                      Tekan nama orang untuk melihat detail bon, edit/hapus, atau bayar sebagian.
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => openManualModalForCustomer('')}
+                    onClick={() => openAddKasbonModal('')}
                     className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#123274] hover:bg-[#0d2558] text-white font-extrabold text-base cursor-pointer"
                   >
                     <Plus className="w-5 h-5 text-[#FACC15]" />
@@ -2882,7 +3170,7 @@
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => openManualModalForCustomer(activeCustomer.name)}
+                      onClick={() => openAddKasbonModal(activeCustomer.name)}
                       className="px-4 py-2.5 rounded-xl bg-[#123274] hover:bg-[#0d2558] text-white font-bold text-sm inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Plus className="w-4 h-4 text-[#FACC15]" />
@@ -2890,16 +3178,57 @@
                     </button>
 
                     {activeCustomer.unpaidTotal > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => markAllCustomerPaid(activeCustomer.key)}
-                        className="px-4 py-2.5 rounded-xl bg-[#FACC15] hover:bg-amber-400 text-[#123274] font-extrabold text-sm cursor-pointer"
-                      >
-                        Lunasi Semua
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={openPayNominalModal}
+                          className="px-4 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[#123274] font-extrabold text-sm inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Wallet className="w-4 h-4" />
+                          <span>Bayar Nominal</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => markAllCustomerPaid(activeCustomer.key)}
+                          className="px-4 py-2.5 rounded-xl bg-[#FACC15] hover:bg-amber-400 text-[#123274] font-extrabold text-sm cursor-pointer"
+                        >
+                          Lunasi Semua
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
+
+                {customerPaymentHistory.length > 0 && (
+                  <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-2.5">
+                    <h3 className="text-base font-extrabold text-[#123274]">
+                      Riwayat Pembayaran Masuk ({activeCustomer.name})
+                    </h3>
+                    <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                      {customerPaymentHistory.map((pay) => (
+                        <div
+                          key={pay.id}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 text-sm"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-800">
+                              {pay.date} {pay.time ? `• ${pay.time}` : ''}
+                            </span>
+                            {pay.note && (
+                              <span className="ml-2 text-xs font-semibold text-emerald-800">
+                                ({pay.note})
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-extrabold text-emerald-700 shrink-0">
+                            +{formatRupiah(pay.amount)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-4">
                   {entriesByDate.map((dateGroup) => (
@@ -2941,72 +3270,106 @@
                       </div>
 
                       <div className="space-y-3">
-                        {dateGroup.entries.map((entry) => (
-                          <div
-                            key={entry.id}
-                            className={`p-4 rounded-xl border ${
-                              entry.status === 'paid'
-                                ? 'bg-slate-50/80 border-slate-200'
-                                : 'bg-amber-50/40 border-amber-200'
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                              <div className="flex items-center gap-2 text-xs font-bold text-slate-600">
-                                <Clock className="w-4 h-4 text-[#123274]" />
-                                <span>Jam {entry.time || '-'}</span>
-                                <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-700">
-                                  {entry.source === 'pos' ? 'Dari Kasir' : 'Input Manual'}
-                                </span>
-                              </div>
+                        {dateGroup.entries.map((entry) => {
+                          const paidAmt = getKasbonPaidAmount(entry);
+                          const remAmt = getKasbonRemainingAmount(entry);
+                          const isEntryPaid = remAmt <= 0 && Number(entry.totalAmount || 0) > 0;
 
-                              <span
-                                className={`px-3 py-1 rounded-full text-xs font-extrabold ${
-                                  entry.status === 'paid'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : 'bg-red-100 text-red-700'
-                                }`}
-                              >
-                                {entry.status === 'paid' ? 'LUNAS' : 'BELUM LUNAS'}
-                              </span>
-                            </div>
-
-                            <div className="space-y-1.5 my-2">
-                              {(entry.items || []).map((it, idx) => (
-                                <div
-                                  key={idx}
-                                  className="flex items-center justify-between text-sm text-slate-800"
-                                >
-                                  <span>
-                                    <strong>{it.qty}x</strong> {it.name}
-                                  </span>
-                                  <span className="font-bold">
-                                    {formatRupiah(Number(it.sellPrice || 0) * Number(it.qty || 0))}
+                          return (
+                            <div
+                              key={entry.id}
+                              className={`p-4 rounded-xl border ${
+                                isEntryPaid
+                                  ? 'bg-slate-50/80 border-slate-200'
+                                  : 'bg-amber-50/40 border-amber-200'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                                <div className="flex items-center gap-2 text-xs font-bold text-slate-600">
+                                  <Clock className="w-4 h-4 text-[#123274]" />
+                                  <span>Jam {entry.time || '-'}</span>
+                                  <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-700">
+                                    {entry.source === 'pos' ? 'Dari Kasir' : 'Input Manual'}
                                   </span>
                                 </div>
-                              ))}
-                            </div>
 
-                            <div className="pt-2.5 mt-2.5 border-t border-slate-200/80 flex items-center justify-between gap-2">
-                              <div className="font-extrabold text-base text-[#123274]">
-                                Total Bon: {formatRupiah(entry.totalAmount)}
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`px-3 py-1 rounded-full text-xs font-extrabold ${
+                                      isEntryPaid
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-red-100 text-red-700'
+                                    }`}
+                                  >
+                                    {isEntryPaid ? 'LUNAS' : 'BELUM LUNAS'}
+                                  </span>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditKasbonModal(entry)}
+                                    aria-label="Edit Bon"
+                                    className="p-2 rounded-lg bg-blue-50 text-[#123274] hover:bg-blue-100 cursor-pointer"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteEntryId(entry.id)}
+                                    aria-label="Hapus Bon"
+                                    className="p-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </div>
 
-                              {entry.status === 'unpaid' ? (
-                                <button
-                                  type="button"
-                                  onClick={() => markEntryPaid(entry.id)}
-                                  className="px-4 py-2 rounded-xl bg-[#123274] hover:bg-[#0d2558] text-white font-bold text-xs cursor-pointer"
-                                >
-                                  Tandai Lunas
-                                </button>
-                              ) : (
-                                <span className="text-xs font-semibold text-emerald-700">
-                                  Lunas: {entry.paidAt || '-'}
-                                </span>
-                              )}
+                              <div className="space-y-1.5 my-2">
+                                {(entry.items || []).map((it, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="flex items-center justify-between text-sm text-slate-800"
+                                  >
+                                    <span>
+                                      <strong>{it.qty}x</strong> {it.name}
+                                    </span>
+                                    <span className="font-bold">
+                                      {formatRupiah(Number(it.sellPrice || 0) * Number(it.qty || 0))}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div className="pt-2.5 mt-2.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+                                <div className="space-y-0.5">
+                                  <div className="font-extrabold text-base text-[#123274]">
+                                    Total Bon: {formatRupiah(entry.totalAmount)}
+                                  </div>
+                                  {!isEntryPaid && (
+                                    <div className="text-xs font-bold text-slate-600">
+                                      Terbayar: <span className="text-emerald-700">{formatRupiah(paidAmt)}</span> • Sisa:{' '}
+                                      <span className="text-red-600">{formatRupiah(remAmt)}</span>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {!isEntryPaid ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => markEntryPaid(entry.id)}
+                                    className="px-4 py-2 rounded-xl bg-[#123274] hover:bg-[#0d2558] text-white font-bold text-xs cursor-pointer"
+                                  >
+                                    Tandai Lunas
+                                  </button>
+                                ) : (
+                                  <span className="text-xs font-semibold text-emerald-700">
+                                    Lunas: {entry.paidAt || '-'}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   ))}
@@ -3014,17 +3377,19 @@
               </div>
             )}
 
-            {showManualModal && (
+            {showFormModal && (
               <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4 overflow-y-auto">
                 <form
-                  onSubmit={handleSaveManualKasbon}
+                  onSubmit={handleSaveKasbonForm}
                   className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-xl border border-slate-200 animate-pop-in space-y-4 my-auto"
                 >
                   <div className="flex items-center justify-between">
-                    <h3 className="text-xl font-extrabold text-[#123274]">Catat Kasbon Langsung</h3>
+                    <h3 className="text-xl font-extrabold text-[#123274]">
+                      {editingEntryId ? 'Edit Catatan Kasbon' : 'Catat Kasbon Langsung'}
+                    </h3>
                     <button
                       type="button"
-                      onClick={() => setShowManualModal(false)}
+                      onClick={() => setShowFormModal(false)}
                       className="p-2 rounded-xl bg-slate-100 text-slate-700 cursor-pointer"
                     >
                       <X className="w-5 h-5" />
@@ -3037,8 +3402,8 @@
                     </label>
                     <input
                       type="text"
-                      value={manualName}
-                      onChange={(e) => setManualName(e.target.value)}
+                      value={formName}
+                      onChange={(e) => setFormName(e.target.value)}
                       placeholder="Masukkan nama pembeli"
                       className="w-full px-4 py-2.5 rounded-xl border-2 border-slate-200 focus:border-[#123274] focus:outline-none text-base font-bold"
                     />
@@ -3051,8 +3416,8 @@
                       </label>
                       <input
                         type="date"
-                        value={manualDate}
-                        onChange={(e) => setManualDate(e.target.value)}
+                        value={formDate}
+                        onChange={(e) => setFormDate(e.target.value)}
                         className="w-full px-3 py-2.5 rounded-xl border-2 border-slate-200 focus:border-[#123274] focus:outline-none text-sm font-bold"
                       />
                     </div>
@@ -3060,8 +3425,8 @@
                       <label className="block text-sm font-bold text-slate-700 mb-1">Jam Bon</label>
                       <input
                         type="time"
-                        value={manualTime}
-                        onChange={(e) => setManualTime(e.target.value)}
+                        value={formTime}
+                        onChange={(e) => setFormTime(e.target.value)}
                         className="w-full px-3 py-2.5 rounded-xl border-2 border-slate-200 focus:border-[#123274] focus:outline-none text-sm font-bold"
                       />
                     </div>
@@ -3075,20 +3440,20 @@
                         type="file"
                         accept="image/*"
                         capture="environment"
-                        onChange={handleManualPhotoUpload}
+                        onChange={handleFormPhotoUpload}
                         className="hidden"
                       />
                     </label>
-                    {manualPhoto && (
+                    {formPhoto && (
                       <div className="flex items-center gap-2">
                         <img
-                          src={manualPhoto}
+                          src={formPhoto}
                           alt="Foto"
                           className="w-10 h-10 rounded-xl object-cover"
                         />
                         <button
                           type="button"
-                          onClick={() => setManualPhoto('')}
+                          onClick={() => setFormPhoto('')}
                           className="text-xs font-bold text-red-600 cursor-pointer"
                         >
                           Hapus
@@ -3102,19 +3467,19 @@
                       <span className="text-sm font-bold text-slate-700">Rincian Barang Bon</span>
                       <button
                         type="button"
-                        onClick={addManualRow}
+                        onClick={addFormRow}
                         className="text-xs font-extrabold text-[#123274] hover:underline cursor-pointer"
                       >
                         + Tambah Baris
                       </button>
                     </div>
 
-                    {manualItems.map((row, idx) => (
+                    {formItems.map((row, idx) => (
                       <div key={idx} className="grid grid-cols-12 gap-2 items-center">
                         <input
                           type="text"
                           value={row.name}
-                          onChange={(e) => updateManualRow(idx, 'name', e.target.value)}
+                          onChange={(e) => updateFormRow(idx, 'name', e.target.value)}
                           placeholder="Nama barang"
                           className="col-span-5 px-3 py-2 rounded-xl border border-slate-300 text-sm font-semibold"
                         />
@@ -3122,7 +3487,7 @@
                           type="number"
                           min="1"
                           value={row.qty}
-                          onChange={(e) => updateManualRow(idx, 'qty', e.target.value)}
+                          onChange={(e) => updateFormRow(idx, 'qty', e.target.value)}
                           placeholder="Jml"
                           className="col-span-2 px-2 py-2 rounded-xl border border-slate-300 text-sm font-bold text-center"
                         />
@@ -3130,14 +3495,14 @@
                           type="number"
                           min="0"
                           value={row.price}
-                          onChange={(e) => updateManualRow(idx, 'price', e.target.value)}
+                          onChange={(e) => updateFormRow(idx, 'price', e.target.value)}
                           placeholder="Harga"
                           className="col-span-4 px-3 py-2 rounded-xl border border-slate-300 text-sm font-bold"
                         />
                         <button
                           type="button"
-                          onClick={() => removeManualRow(idx)}
-                          disabled={manualItems.length <= 1}
+                          onClick={() => removeFormRow(idx)}
+                          disabled={formItems.length <= 1}
                           className="col-span-1 p-2 rounded-xl text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -3149,7 +3514,7 @@
                   <div className="grid grid-cols-2 gap-3 pt-2">
                     <button
                       type="button"
-                      onClick={() => setShowManualModal(false)}
+                      onClick={() => setShowFormModal(false)}
                       className="py-3 rounded-xl bg-slate-100 text-slate-700 font-bold cursor-pointer"
                     >
                       Batal
@@ -3158,43 +3523,230 @@
                       type="submit"
                       className="py-3 rounded-xl bg-[#123274] text-white font-extrabold cursor-pointer"
                     >
-                      Simpan Bon
+                      {editingEntryId ? 'Simpan Perubahan' : 'Simpan Bon'}
                     </button>
                   </div>
                 </form>
+              </div>
+            )}
+
+            {showPayModal && activeCustomer && (
+              <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4">
+                <form
+                  onSubmit={handleSubmitPartialOrFullPayment}
+                  className="bg-white rounded-3xl max-w-md w-full p-6 shadow-xl border border-slate-200 animate-pop-in space-y-4"
+                >
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xl font-extrabold text-[#123274]">
+                      Bayar Kasbon — {activeCustomer.name}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowPayModal(false)}
+                      className="p-2 rounded-xl bg-slate-100 text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between">
+                    <span className="text-sm font-bold text-slate-700">Total Sisa Kasbon</span>
+                    <span className="text-lg font-extrabold text-red-600">
+                      {formatRupiah(activeCustomer.unpaidTotal)}
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-1">
+                      Jumlah Uang yang Dibayar (Rp) *
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max={activeCustomer.unpaidTotal}
+                      value={payAmountInput}
+                      onChange={(e) => setPayAmountInput(e.target.value)}
+                      placeholder="Contoh: 50000"
+                      className="w-full px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-[#123274] focus:outline-none text-lg font-extrabold"
+                      autoFocus
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {[10000, 20000, 50000, 100000]
+                      .filter((amt) => amt < activeCustomer.unpaidTotal)
+                      .map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setPayAmountInput(String(amt))}
+                          className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-extrabold text-slate-800 cursor-pointer"
+                        >
+                          {formatRupiah(amt)}
+                        </button>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={() => setPayAmountInput(String(activeCustomer.unpaidTotal))}
+                      className="px-3 py-1.5 rounded-lg bg-[#FACC15] text-xs font-extrabold text-[#123274] cursor-pointer"
+                    >
+                      Pelunasan Pas ({formatRupiah(activeCustomer.unpaidTotal)})
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Tanggal Bayar
+                      </label>
+                      <input
+                        type="date"
+                        value={payDateInput}
+                        onChange={(e) => setPayDateInput(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Jam Bayar
+                      </label>
+                      <input
+                        type="time"
+                        value={payTimeInput}
+                        onChange={(e) => setPayTimeInput(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowPayModal(false)}
+                      className="py-3 rounded-xl bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      className="py-3 rounded-xl bg-[#123274] text-white font-extrabold cursor-pointer"
+                    >
+                      Simpan Pembayaran
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {deleteEntryId && (
+              <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4">
+                <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-xl border border-slate-200 animate-pop-in space-y-4">
+                  <h3 className="text-xl font-extrabold text-slate-900">Hapus Catatan Bon Ini?</h3>
+                  <p className="text-sm text-slate-600">
+                    Catatan bon yang dihapus akan hilang dari daftar kasbon.
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setDeleteEntryId(null)}
+                      className="py-3 rounded-xl bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={confirmDeleteKasbonEntry}
+                      className="py-3 rounded-xl bg-red-600 text-white font-extrabold cursor-pointer"
+                    >
+                      Hapus
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
           </div>
         );
       }
 
-      // 5. RANGKUMAN PENJUALAN
       function SalesReportView({ transactions }) {
         const [filterMode, setFilterMode] = useState('daily');
         const [selectedDate, setSelectedDate] = useState(getTodayDateString());
         const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthString());
 
-        const filteredTx = useMemo(() => {
-          return transactions.filter((tx) => {
-            if (!tx || tx.status === 'unpaid') return false;
-            if (filterMode === 'daily') return tx.date === selectedDate;
-            return typeof tx.date === 'string' && tx.date.startsWith(selectedMonth);
+        const reportEntries = useMemo(() => {
+          const rows = [];
+          transactions.forEach((tx) => {
+            if (!tx) return;
+            if (tx.paymentMethod === 'KASBON') {
+              const pays = Array.isArray(tx.payments) ? tx.payments : [];
+              if (pays.length > 0) {
+                pays.forEach((pay, idx) => {
+                  const pDate = pay.date || tx.date;
+                  const matchPeriod =
+                    filterMode === 'daily'
+                      ? pDate === selectedDate
+                      : typeof pDate === 'string' && pDate.startsWith(selectedMonth);
+                  if (!matchPeriod) return;
+                  rows.push({
+                    id: `${tx.id}-pay-${pay.id || idx}`,
+                    date: pDate,
+                    time: pay.time || tx.time || '-',
+                    paymentMethod: 'KASBON_PAYMENT',
+                    customerName: tx.customerName || '-',
+                    totalAmount: Number(pay.amount || 0),
+                    items: [],
+                    isKasbonPayment: true,
+                    note: pay.note || 'Bayar Kasbon',
+                  });
+                });
+              } else if (tx.status === 'paid') {
+                const pDate = (tx.paidAt || '').slice(0, 10) || tx.date;
+                const matchPeriod =
+                  filterMode === 'daily'
+                    ? pDate === selectedDate
+                    : typeof pDate === 'string' && pDate.startsWith(selectedMonth);
+                if (matchPeriod) {
+                  rows.push({
+                    ...tx,
+                    date: pDate,
+                    paymentMethod: 'KASBON',
+                    isKasbonPayment: true,
+                    note: 'Kasbon Lunas',
+                  });
+                }
+              }
+              return;
+            }
+
+            if (tx.status === 'unpaid') return;
+            const matchPeriod =
+              filterMode === 'daily'
+                ? tx.date === selectedDate
+                : typeof tx.date === 'string' && tx.date.startsWith(selectedMonth);
+            if (!matchPeriod) return;
+            rows.push({ ...tx, isKasbonPayment: false });
+          });
+
+          return rows.sort((a, b) => {
+            const dCmp = String(b.date || '').localeCompare(String(a.date || ''));
+            if (dCmp !== 0) return dCmp;
+            return String(b.time || '').localeCompare(String(a.time || ''));
           });
         }, [transactions, filterMode, selectedDate, selectedMonth]);
 
         const summary = useMemo(() => {
           let omzet = 0;
           let modal = 0;
-          filteredTx.forEach((tx) => {
+          reportEntries.forEach((tx) => {
             omzet += Number(tx.totalAmount || 0);
-            if (Array.isArray(tx.items)) {
+            if (!tx.isKasbonPayment && Array.isArray(tx.items)) {
               tx.items.forEach((it) => {
                 modal += Number(it.costPrice || 0) * Number(it.qty || 0);
               });
             }
           });
-          return { omzet, modal, laba: omzet - modal, count: filteredTx.length };
-        }, [filteredTx]);
+          return { omzet, modal, laba: omzet - modal, count: reportEntries.length };
+        }, [reportEntries]);
 
         return (
           <div className="space-y-6">
@@ -3250,7 +3802,7 @@
                   {formatRupiah(summary.omzet)}
                 </div>
                 <div className="text-xs font-semibold text-slate-400 mt-1">
-                  {summary.count} transaksi lunas
+                  {summary.count} catatan masuk
                 </div>
               </div>
 
@@ -3276,13 +3828,13 @@
             <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-3">
               <h2 className="text-lg font-extrabold text-[#123274]">Rincian Transaksi</h2>
 
-              {filteredTx.length === 0 ? (
+              {reportEntries.length === 0 ? (
                 <div className="py-10 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200">
                   <p className="font-bold text-slate-600">Tidak ada transaksi lunas pada periode ini</p>
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {filteredTx.map((tx) => (
+                  {reportEntries.map((tx) => (
                     <div
                       key={tx.id}
                       className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3"
@@ -3297,11 +3849,13 @@
                               ? 'CASH'
                               : tx.paymentMethod === 'QRIS_TRANSFER'
                               ? 'Transfer / QRIS'
-                              : `Kasbon Lunas (${tx.customerName || '-'})`}
+                              : `Bayar Kasbon (${tx.customerName || '-'})`}
                           </span>
                         </div>
                         <div className="text-xs text-slate-600 font-medium">
-                          {(tx.items || []).map((i) => `${i.qty}x ${i.name}`).join(', ')}
+                          {tx.isKasbonPayment
+                            ? `${tx.note || 'Pembayaran Kasbon'} — ${tx.customerName || '-'}`
+                            : (tx.items || []).map((i) => `${i.qty}x ${i.name}`).join(', ')}
                         </div>
                       </div>
 
@@ -3317,7 +3871,6 @@
         );
       }
 
-      // 6. PANTAU STOK BARANG
       function StockFlowView({ products, transactions }) {
         const outgoingChartData = useMemo(() => {
           const map = {};
@@ -3431,7 +3984,6 @@
         );
       }
 
-      // 7. REKOMENDASI HARGA
       function PricingRecommendationView({ geminiApiKey, setGeminiApiKey, showToast }) {
         const [itemName, setItemName] = useState('');
         const [costPrice, setCostPrice] = useState('');
@@ -3847,7 +4399,7 @@ Jawab HANYA dalam format JSON murni tanpa markdown code block dengan struktur pe
     <script>
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch(() => {});
+          navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
         });
       }
     </script>
